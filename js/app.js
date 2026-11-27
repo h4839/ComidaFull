@@ -8,7 +8,8 @@ const sb = window.supabaseClient;
 const app = document.getElementById('app');
 
 // Datos de contacto que se muestran en "Ayuda y contacto" (déjalos vacíos si no quieres mostrarlos).
-const CONTACTO = { correo: '', telefono: '' };
+// ⚠️ CORRECCIÓN 7: escribe aquí el correo REAL de soporte (y un teléfono si quieres). Sin correo, la pantalla de ayuda avisa que no está configurado.
+const CONTACTO = { correo: 'alvardochavemi@gmail.com', telefono: '' };
 
 /* =====================================================================
    Estado global
@@ -159,6 +160,93 @@ const loader = () => `<div class="loader"><div class="spin" aria-label="Cargando
 const go = (path) => { if (location.hash === '#' + path) route(); else location.hash = '#' + path; };
 
 /* =====================================================================
+   CORRECCIONES v2 · piezas comunes
+   ===================================================================== */
+
+/* ---------- Corrección 9 · Fotos privadas (URL firmada) ----------
+   El bucket "fotos" ya no es público. En la base se guarda la RUTA del archivo
+   (o una URL pública antigua, de la que se extrae la ruta) y aquí se pide una
+   URL firmada temporal. Las <img> se escriben con data-foto="ruta". */
+const FOTO_CACHE = new Map(); // ruta → { url, exp }
+const fotoPath = (u) => {
+    if (!u) return '';
+    const m = String(u).match(/\/fotos\/([^?]+)/);
+    return m ? decodeURIComponent(m[1]) : String(u);
+};
+async function cargarFotos(root = app) {
+    const imgs = $$('img[data-foto]', root).filter((i) => !i.getAttribute('src'));
+    if (!imgs.length) return;
+    const ahora = Date.now();
+    const faltan = [...new Set(imgs.map((i) => i.dataset.foto))].filter((p) => { const c = FOTO_CACHE.get(p); return !c || c.exp < ahora; });
+    if (faltan.length) {
+        const { data } = await sb.storage.from('fotos').createSignedUrls(faltan, 3600);
+        (data || []).forEach((d) => { if (d.signedUrl) FOTO_CACHE.set(d.path, { url: d.signedUrl, exp: ahora + 50 * 60 * 1000 }); });
+    }
+    imgs.forEach((i) => {
+        const c = FOTO_CACHE.get(i.dataset.foto);
+        if (c) i.src = c.url;
+        else { const s = document.createElement('span'); s.textContent = '🍽️'; i.replaceWith(s); }
+    });
+}
+(() => {
+    let t = null;
+    new MutationObserver(() => { clearTimeout(t); t = setTimeout(() => cargarFotos().catch(() => {}), 40); })
+        .observe(app, { childList: true, subtree: true });
+})();
+
+/* ---------- Corrección 11 · Conexión ----------
+   Una operación solo se da por buena si el servidor confirma que la guardó.
+   Si la conexión se cae a mitad, se consulta el estado real antes de decir nada. */
+const esErrorRed = (e) => /Failed to fetch|NetworkError|Load failed|network|TIMEOUT/i.test(String((e && e.message) || e || ''));
+const conTiempo = (promesa, ms) => Promise.race([promesa, new Promise((_, rej) => setTimeout(() => rej(new Error('TIMEOUT')), ms))]);
+
+async function operacionSegura(ejecutar, comprobar) {
+    if (!navigator.onLine) return { data: null, error: new Error('Sin conexión a internet. No se guardó nada; inténtalo cuando vuelvas a tener señal.') };
+    let res;
+    try { res = await conTiempo(ejecutar(), 20000); } catch (e) { res = { data: null, error: e }; }
+    if (!res) return { data: null, error: null };
+    if (!res.error || !esErrorRed(res.error)) return res;
+    // La conexión falló a mitad de camino: puede que el servidor sí lo haya guardado.
+    try {
+        if (comprobar && await conTiempo(comprobar(), 10000)) return { data: null, error: null, verificado: true };
+        return { data: null, error: new Error('No se guardó por falta de conexión. Inténtalo de nuevo cuando tengas señal.') };
+    } catch (e2) {
+        return { data: null, error: new Error('Se perdió la conexión y no podemos confirmar si se guardó. Revisa tu lista antes de repetirlo.') };
+    }
+}
+
+window.addEventListener('offline', () => toast('Sin conexión. Nada se guardará hasta que vuelvas a tener internet.', 'err'));
+window.addEventListener('online', () => toast('Conexión recuperada.', 'ok'));
+
+/* ---------- Corrección 4 · Límite de recogida = fecha de caducidad + hora límite (México, UTC-6) ---------- */
+const limiteMs = (fecha, hora) => Date.parse(`${String(fecha).slice(0, 10)}T${fmtHora(hora)}:00-06:00`);
+const txtLimite = (x) => `${fmtDMA(x.fecha_caducidad)} a las ${fmtHora(x.hora_limite)}`;
+
+/* ---------- Corrección 6 · Cancelar una reserva con motivo ---------- */
+function cancelarReserva(id, despues) {
+    const donante = S.perfil.rol === 'donante';
+    modal({
+        titulo: '¿Cancelar esta reserva?',
+        texto: donante
+            ? 'El lote se retirará y se avisará al comedor.'
+            : 'Si todavía hay tiempo, el lote volverá a estar disponible para otros comedores. Se avisará a la empresa.',
+        cuerpo: `<div class="field mt12"><label for="m-motivo">Motivo *</label><textarea class="input" id="m-motivo" maxlength="240" placeholder="Cuéntanos qué pasó"></textarea></div>`,
+        confirmar: 'Sí, cancelar reserva', peligro: true,
+        onConfirm: async (m) => {
+            const motivo = $('#m-motivo', m).value.trim();
+            if (motivo.length < 5) throw new Error('Escribe el motivo (mínimo 5 caracteres).');
+            const { data, error } = await operacionSegura(
+                () => sb.rpc('cancelar_reserva', { p_id: id, p_motivo: motivo }),
+                async () => { const { data: z } = await sb.from('excedentes').select('estado').eq('id', id).maybeSingle(); return !!z && z.estado !== 'aceptado'; }
+            );
+            if (error) throw error;
+            toast(data === 'liberado' ? 'Reserva cancelada. El lote volvió a estar disponible.' : data === 'cancelado' ? 'Reserva cancelada y lote retirado.' : 'Reserva cancelada.', 'ok');
+            if (despues) despues();
+        }
+    });
+}
+
+/* =====================================================================
    Acceso a datos (Supabase)
    ===================================================================== */
 const API = {
@@ -227,12 +315,20 @@ function pintarBadge() {
 
 /* Documentos cortos que se muestran en ventanas */
 function verAyuda() {
-    const extra = [CONTACTO.correo && `<p><b>Correo:</b> <a href="mailto:${esc(CONTACTO.correo)}">${esc(CONTACTO.correo)}</a></p>`, CONTACTO.telefono && `<p><b>Teléfono:</b> ${esc(CONTACTO.telefono)}</p>`].filter(Boolean).join('');
+    // Corrección 7 · soporte real: correo con datos de la cuenta ya escritos para que el equipo pueda atender más rápido.
+    const p = S.perfil || {};
+    const asunto = encodeURIComponent('Ayuda Comida Full');
+    const cuerpo = encodeURIComponent(`Hola, necesito ayuda con Comida Full.\n\nCuenta: ${(S.session && S.session.user.email) || '(sin sesión)'}\nRol: ${p.rol || '-'}\nQué pasó (registro, reserva o entrega):\n`);
+    const extra = CONTACTO.correo
+        ? `<p><b>Correo:</b> <a href="mailto:${esc(CONTACTO.correo)}">${esc(CONTACTO.correo)}</a></p>`
+          + (CONTACTO.telefono ? `<p><b>Teléfono:</b> <a href="tel:${esc(CONTACTO.telefono)}">${esc(CONTACTO.telefono)}</a></p>` : '')
+          + `<a class="btn btn-primary btn-block mt12" href="mailto:${esc(CONTACTO.correo)}?subject=${asunto}&body=${cuerpo}">${ico('mail')} Escribir a soporte</a>`
+        : `<p class="muted small">El canal de soporte aún no está configurado. Avisa a quien administra la plataforma.</p>`;
     modal({
         titulo: 'Ayuda y contacto',
         cuerpo: `<div class="doc">
-            <p>¿Tienes dudas sobre una publicación, una recogida o tu cuenta? Escribe a la administración de Comida Full desde el correo con el que te registraste y cuéntanos qué pasó.</p>
-            <p><b>Tip:</b> si una recogida se complica, avisa al contacto que aparece en la reserva y registra el motivo en la plataforma.</p>
+            <p>¿Tienes problemas con tu registro, una reserva o una entrega? Escríbenos y cuéntanos qué pasó; responderemos al correo con el que te registraste.</p>
+            <p><b>Reservas:</b> si no puedes recoger un lote, cancela la reserva desde “Mis reservas” indicando el motivo, para que otro comedor pueda tomarlo.</p>
             ${extra}</div>`
     });
 }
@@ -292,7 +388,7 @@ function vHome() {
                 <p class="lead">Conectamos empresas con comedores comunitarios para que los alimentos lleguen a quienes los necesitan.</p>
                 <div class="hero-photo">
                     <div class="emoji" aria-hidden="true">🥬🍞🍅🥕</div>
-                    <img src="img/hero.jpg" alt="Canasta con verduras y pan rescatados" onerror="this.remove()">
+                    <img src="portada.jpeg" alt="Canasta con verduras y pan rescatados" onerror="this.remove()">
                 </div>
                 <div class="numbers">
                     <div><b id="st-porciones">–</b><span>porciones rescatadas</span></div>
@@ -645,43 +741,79 @@ function itemPublicacion(x) {
     else if (x.estado === 'vencido') sub = `<span class="item-sub">Caducó el ${fmtFecha(x.fecha_caducidad)}</span>`;
     else sub = `<span class="item-sub">${fmtFecha(x.fecha_caducidad)}</span>`;
     return `<button class="item" data-go="/publicacion/${esc(x.id)}">
-        <span class="thumb">${x.foto_url ? `<img src="${esc(x.foto_url)}" alt="" loading="lazy">` : '🍽️'}</span>
+        <span class="thumb">${x.foto_url ? `<img data-foto="${esc(fotoPath(x.foto_url))}" alt="" loading="lazy">` : '🍽️'}</span>
         <span class="item-body"><span class="item-title">${esc(x.tipo_alimento)}</span>
             <span class="item-meta">${pill(x.estado)}<span>${esc(fmtCant(x.cantidad, x.unidad))}</span></span>${sub}</span>
         <span class="chev">${ico('chev')}</span></button>`;
 }
 
-function vPublicar() {
+async function vPublicar() {
     const p = S.perfil;
+    const cabecera = `<h1 class="h2 mt8">Comparte tu excedente</h1>`;
+    app.innerHTML = `${topBack('/mis-publicaciones')}<main class="screen with-nav">${cabecera}${loader()}</main>${navInferior('/publicar')}`;
+
+    // Reglas de inocuidad (tablas reglas_inocuidad y limites_temperatura). El servidor las vuelve a aplicar siempre.
+    let reglas = [], limites = [];
+    try {
+        const [r, l] = await Promise.all([sb.from('reglas_inocuidad').select('*').order('etiqueta'), sb.from('limites_temperatura').select('*')]);
+        if (r.error) throw r.error;
+        if (l.error) throw l.error;
+        reglas = r.data || []; limites = l.data || [];
+    } catch (e) {
+        const m = $('main'); if (!m) return;
+        m.innerHTML = `${cabecera}<div class="notice notice-err">${ico('alert')}<div><b>No se pudieron cargar las reglas de inocuidad</b><span>${esc(msgErr(e))}</span></div></div><button class="btn btn-outline btn-block mt16" onclick="location.reload()">Reintentar</button>`;
+        return;
+    }
+    if (location.hash !== '#/publicar') return;
+
+    const optsCat = reglas.filter((r) => r.permitido).map((r) => `<option value="${esc(r.categoria)}">${esc(r.etiqueta)}</option>`).join('');
+    const noAceptados = reglas.filter((r) => !r.permitido).map((r) => r.etiqueta.toLowerCase());
     app.innerHTML = `
         ${topBack('/mis-publicaciones')}
         <main class="screen with-nav">
-            <h1 class="h2 mt8">Comparte tu excedente</h1>
-            <p class="lead">Los alimentos deben estar aptos para el consumo.</p>
+            ${cabecera}
+            <p class="lead">Solo se aceptan alimentos aptos para el consumo y bien conservados.</p>
             <form class="form" id="f-pub" novalidate>
-                <div class="field"><label for="tipo">Alimento *</label>
-                    <input class="input" id="tipo" maxlength="80" placeholder="Ej. Verduras frescas" required></div>
+                <div class="field"><label for="cat">Tipo de alimento *</label>
+                    <select class="input" id="cat"><option value="">Elige una opción</option>${optsCat}</select>
+                    <span class="form-error" id="e-cat"></span>
+                    ${noAceptados.length ? `<span class="hint">No se aceptan: ${esc(noAceptados.join('; '))}.</span>` : ''}</div>
+                <div class="field"><label for="tipo">¿Qué alimento es? *</label>
+                    <input class="input" id="tipo" maxlength="80" placeholder="Ej. Verduras frescas" required>
+                    <span class="form-error" id="e-tipo"></span></div>
                 <div class="row2">
                     <div class="field"><label for="cantidad">Cantidad *</label>
-                        <input class="input" id="cantidad" type="number" inputmode="decimal" min="0.1" step="any" placeholder="Ej. 12" required></div>
+                        <input class="input" id="cantidad" type="number" inputmode="decimal" min="0.1" step="any" placeholder="Ej. 12" required>
+                        <span class="form-error" id="e-cantidad"></span></div>
                     <div class="field"><label for="unidad">Unidad *</label>
                         <select class="input" id="unidad"><option value="kg">kg</option><option value="porciones">porciones</option><option value="piezas">piezas</option><option value="litros">litros</option></select></div>
                 </div>
-                <div class="field" id="w-porc" hidden><label for="porciones">Porciones aproximadas</label>
-                    <input class="input" id="porciones" type="number" inputmode="numeric" min="1" step="1">
-                    <span class="hint">Sirve para el contador público. Sugerido: 4 porciones por kg o litro.</span></div>
+                <span class="hint" id="porc-txt"></span>
+                <div class="field"><label for="cons">¿Cómo se conservó? *</label>
+                    <select class="input" id="cons" disabled><option value="">Primero elige el tipo de alimento</option></select>
+                    <span class="form-error" id="e-cons"></span></div>
+                <div class="field" id="w-temp" style="display:none"><label for="temp">Temperatura del alimento (°C) *</label>
+                    <input class="input" id="temp" type="number" inputmode="decimal" step="any" placeholder="Ej. 4">
+                    <span class="hint" id="h-temp"></span><span class="form-error" id="e-temp"></span></div>
+                <div class="field" id="w-elab" style="display:none"><label for="elab">¿Cuándo se elaboró? *</label>
+                    <input class="input" id="elab" type="datetime-local">
+                    <span class="hint" id="h-elab"></span><span class="form-error" id="e-elab"></span></div>
                 <div class="row2">
                     <div class="field"><label for="fecha">Caducidad *</label>
-                        <input class="input" id="fecha" type="date" min="${hoyISO()}" required></div>
+                        <input class="input" id="fecha" type="date" min="${hoyISO()}" required>
+                        <span class="form-error" id="e-fecha"></span></div>
                     <div class="field"><label for="hora">Hora límite *</label>
-                        <input class="input" id="hora" type="time" value="18:00" required></div>
+                        <input class="input" id="hora" type="time" value="18:00" required>
+                        <span class="form-error" id="e-hora"></span></div>
                 </div>
+                <span class="hint" style="margin-top:-6px">El comedor debe recogerlo antes de esa fecha y hora.</span>
                 <div class="field"><span class="label">Fotografía *</span>
                     <label class="photo" id="drop"><input type="file" accept="image/*" id="foto">
-                        <span class="ph">${ico('camera', 26)}<br>Toma o sube una foto</span></label></div>
+                        <span class="ph">${ico('camera', 26)}<br>Toma o sube una foto</span></label>
+                    <span class="form-error" id="e-foto"></span></div>
                 <div class="locbox">${ico('pin')}<div><b>${esc(p.nombre_organizacion)}</b><span>${esc(p.direccion || 'Sin dirección registrada')}</span></div></div>
                 <label class="check"><input type="checkbox" id="ok-estado"> Declaro que los alimentos están en buen estado, son aptos para el consumo y se conservaron correctamente.</label>
-                <span class="hint" style="margin-top:-6px">Obligatorio para publicar. La recogida debe ocurrir antes de la hora límite.</span>
+                <span class="form-error" id="e-ok"></span>
                 <p class="form-error" id="err"></p>
                 <button class="btn btn-primary btn-block" type="submit">${ico('plus')} Publicar excedente</button>
             </form>
@@ -689,51 +821,145 @@ function vPublicar() {
         ${navInferior('/publicar')}`;
 
     let archivo = null;
+    const tocados = new Set();
+    const val = (id) => ($('#' + id) || {}).value || '';
+    const regla = () => reglas.find((r) => r.categoria === val('cat'));
+    const limite = () => limites.find((l) => l.conservacion === val('cons'));
+    const iniLimite = () => limiteMs(val('fecha'), val('hora'));
+
+    // Misma fórmula que el servidor (calcular_porciones): kg/litros → cantidad × 1000 / gramos por porción.
+    const porcionesEst = () => {
+        const c = parseFloat(val('cantidad'));
+        if (!(c > 0)) return 0;
+        const r = regla(), u = val('unidad');
+        return Math.max(1, Math.round((u === 'kg' || u === 'litros') ? c * 1000 / (r ? Number(r.gramos_porcion) : 250) : c));
+    };
+
+    const errores = () => {
+        const e = {}, r = regla(), l = limite();
+        if (!r) e.cat = 'Elige el tipo de alimento.';
+        else if (!r.permitido) e.cat = r.motivo_rechazo || 'Este tipo de alimento no se puede donar.';
+        if (!val('tipo').trim()) e.tipo = 'Indica qué alimento es.';
+        if (!(parseFloat(val('cantidad')) > 0)) e.cantidad = 'Indica una cantidad mayor a cero.';
+        if (r && r.permitido) {
+            if (!val('cons')) e.cons = 'Elige cómo se conservó.';
+            else if (!r.conservaciones.includes(val('cons'))) e.cons = 'Esa conservación no es válida para este alimento.';
+            if (l && l.requiere_temperatura) {
+                const t = parseFloat(val('temp'));
+                if (Number.isNaN(t)) e.temp = 'Registra la temperatura del alimento.';
+                else if (l.temp_max != null && t > Number(l.temp_max)) e.temp = `Con ${t} °C no se puede donar: debe estar a ${l.temp_max} °C o menos.`;
+                else if (l.temp_min != null && t < Number(l.temp_min)) e.temp = `Con ${t} °C no se puede donar: debe estar a ${l.temp_min} °C o más.`;
+            }
+            if (r.max_horas_elaboracion != null) {
+                const el = Date.parse(`${val('elab')}:00-06:00`);
+                if (!val('elab')) e.elab = 'Indica cuándo se elaboró.';
+                else if (el > Date.now() + 5 * 60000) e.elab = 'La fecha de elaboración no puede ser futura.';
+                else if (val('fecha') && val('hora') && iniLimite() - el > r.max_horas_elaboracion * 3600000)
+                    e.elab = `No pueden pasar más de ${r.max_horas_elaboracion} h entre que se elaboró y la hora límite. Acorta la hora límite.`;
+            }
+        }
+        if (!val('fecha')) e.fecha = 'Indica la fecha de caducidad.';
+        else if (val('fecha') < hoyISO()) e.fecha = 'No puedes publicar un alimento ya caducado.';
+        if (!val('hora')) e.hora = 'Indica la hora límite de recogida.';
+        else if (val('fecha') && iniLimite() <= Date.now()) e.hora = 'Esa fecha y hora ya pasaron.';
+        if (!archivo) e.foto = 'Adjunta una foto del alimento.';
+        if (!$('#ok-estado').checked) e.ok = 'Debes confirmar que la comida está en buen estado.';
+        return e;
+    };
+    const pintar = (todos = false) => {
+        const e = errores();
+        ['cat', 'tipo', 'cantidad', 'cons', 'temp', 'elab', 'fecha', 'hora', 'foto', 'ok'].forEach((k) => {
+            const el = $('#e-' + k);
+            if (el) el.textContent = (todos || tocados.has(k)) && e[k] ? e[k] : '';
+        });
+        return e;
+    };
+
+    const alCambiarCons = () => {
+        const l = limite(), r = regla();
+        const necesitaT = !!(l && l.requiere_temperatura);
+        $('#w-temp').style.display = necesitaT ? '' : 'none';
+        $('#h-temp').textContent = necesitaT
+            ? [l.temp_max != null ? `Máximo ${l.temp_max} °C.` : '', l.temp_min != null ? `Mínimo ${l.temp_min} °C.` : ''].filter(Boolean).join(' ') : '';
+        const necesitaE = !!(r && r.permitido && r.max_horas_elaboracion != null);
+        $('#w-elab').style.display = necesitaE ? '' : 'none';
+        $('#h-elab').textContent = necesitaE ? `Máximo ${r.max_horas_elaboracion} h entre la elaboración y la hora límite de recogida.` : '';
+    };
+    const alCambiarCat = () => {
+        const r = regla(), sel = $('#cons'), actual = sel.value;
+        if (r && r.permitido) {
+            sel.disabled = false;
+            sel.innerHTML = '<option value="">Elige una opción</option>' + r.conservaciones.map((c) => {
+                const l = limites.find((x) => x.conservacion === c);
+                return `<option value="${esc(c)}">${esc(l ? l.etiqueta : c)}</option>`;
+            }).join('');
+            if (r.conservaciones.includes(actual)) sel.value = actual;
+        } else {
+            sel.disabled = true; sel.innerHTML = '<option value="">Primero elige el tipo de alimento</option>';
+        }
+        alCambiarCons();
+    };
+    const pintarPorciones = () => {
+        const n = porcionesEst();
+        $('#porc-txt').textContent = n ? `Equivale a unas ${fmtNum(n)} porciones (se calcula solo según el tipo de alimento).` : '';
+    };
+
     $('#foto').addEventListener('change', (e) => {
         archivo = e.target.files[0] || null;
         const drop = $('#drop'), ph = $('.ph', drop);
-        if (!archivo) { drop.classList.remove('has'); ph.innerHTML = `${ico('camera', 26)}<br>Toma o sube una foto`; return; }
-        drop.classList.add('has');
-        ph.innerHTML = `<img class="mini" alt="Vista previa" src="${URL.createObjectURL(archivo)}"><span><b>${esc(archivo.name)}</b><small>${(archivo.size / 1024).toFixed(0)} KB</small><u>Cambiar fotografía</u></span>`;
+        if (!archivo) { drop.classList.remove('has'); ph.innerHTML = `${ico('camera', 26)}<br>Toma o sube una foto`; }
+        else {
+            drop.classList.add('has');
+            ph.innerHTML = `<img class="mini" alt="Vista previa" src="${URL.createObjectURL(archivo)}"><span><b>${esc(archivo.name)}</b><small>${(archivo.size / 1024).toFixed(0)} KB</small><u>Cambiar fotografía</u></span>`;
+        }
+        tocados.add('foto'); pintar();
     });
-    const sugerirPorciones = () => {
-        const u = $('#unidad').value, c = parseFloat($('#cantidad').value);
-        const necesita = u === 'kg' || u === 'litros';
-        if (necesita && c > 0) $('#porciones').value = Math.round(c * 4);
-    };
-    $('#unidad').addEventListener('change', sugerirPorciones);
-    $('#cantidad').addEventListener('input', sugerirPorciones);
-    sugerirPorciones();
+    const campos = { cat: 'cat', tipo: 'tipo', cantidad: 'cantidad', cons: 'cons', temp: 'temp', elab: 'elab', fecha: 'fecha', hora: 'hora', 'ok-estado': 'ok' };
+    Object.entries(campos).forEach(([id, k]) => {
+        const el = $('#' + id);
+        ['input', 'change'].forEach((ev) => el.addEventListener(ev, () => {
+            tocados.add(k);
+            if (id === 'cat') alCambiarCat();
+            if (id === 'cons') alCambiarCons();
+            if (id === 'fecha' || id === 'hora') tocados.add('elab');
+            pintarPorciones(); pintar();
+        }));
+    });
+    $('#unidad').addEventListener('change', () => { pintarPorciones(); });
 
     $('#f-pub').addEventListener('submit', async (e) => {
         e.preventDefault();
         const err = $('#err'), btn = $('button[type=submit]');
         err.textContent = '';
-        const tipo = $('#tipo').value.trim(), cantidad = parseFloat($('#cantidad').value), unidad = $('#unidad').value;
-        const fecha = $('#fecha').value, hora = $('#hora').value;
-        if (!tipo) { err.textContent = 'Indica qué alimento es.'; return; }
-        if (!(cantidad > 0)) { err.textContent = 'Indica una cantidad mayor a cero.'; return; }
-        if (!fecha) { err.textContent = 'Indica la fecha de caducidad.'; return; }
-        if (fecha < hoyISO()) { err.textContent = 'No puedes publicar un alimento ya caducado.'; return; }
-        if (!hora) { err.textContent = 'Indica la hora límite para recogerlo.'; return; }
-        if (!archivo) { err.textContent = 'Adjunta al menos una foto del alimento.'; return; }
-        if (!$('#ok-estado').checked) { err.textContent = 'Debes confirmar que la comida está en buen estado.'; return; }
-        const porc = (unidad === 'kg' || unidad === 'litros') ? parseInt($('#porciones').value, 10) || Math.round(cantidad * 4) : Math.round(cantidad);
+        const bad = pintar(true);
+        const primero = Object.keys(bad)[0];
+        if (primero) { const el = $('#' + (primero === 'ok' ? 'ok-estado' : primero)); if (el && el.focus) el.focus(); return; }
 
         btn.disabled = true; btn.lastChild.textContent = ' Publicando…';
+        const r = regla(), l = limite();
+        const ruta = `${S.session.user.id}/${Date.now()}.jpg`;
         try {
             const blob = await comprimirImagen(archivo);
-            const ruta = `${S.session.user.id}/${Date.now()}.jpg`;
             const { error: eUp } = await sb.storage.from('fotos').upload(ruta, blob, { contentType: 'image/jpeg', upsert: false });
             if (eUp) throw eUp;
-            const { data: pub } = sb.storage.from('fotos').getPublicUrl(ruta);
-            const { data: nuevo, error } = await sb.from('excedentes').insert([{
-                donante_id: S.session.user.id, tipo_alimento: tipo, cantidad, unidad, porciones: porc,
-                fecha_caducidad: fecha, hora_limite: hora, foto_url: pub.publicUrl, buen_estado_confirmado: true, estado: 'publicado'
-            }]).select('id').single();
+            let nuevoId = null;
+            const fila = {
+                donante_id: S.session.user.id, tipo_alimento: val('tipo').trim(), categoria: r.categoria, conservacion: val('cons'),
+                temperatura_c: l && l.requiere_temperatura ? parseFloat(val('temp')) : null,
+                elaborado_at: r.max_horas_elaboracion != null ? new Date(`${val('elab')}:00-06:00`).toISOString() : null,
+                cantidad: parseFloat(val('cantidad')), unidad: val('unidad'),
+                fecha_caducidad: val('fecha'), hora_limite: val('hora'),
+                foto_url: ruta,                 // se guarda la RUTA; la foto se ve con URL firmada
+                buen_estado_confirmado: true, estado: 'publicado'
+            };
+            const { data, error } = await operacionSegura(
+                () => sb.from('excedentes').insert([fila]).select('id').single(),
+                async () => { const { data: z } = await sb.from('excedentes').select('id').eq('foto_url', ruta).maybeSingle(); nuevoId = z && z.id; return !!z; }
+            );
             if (error) throw error;
             toast('¡Excedente publicado! Los comedores ya pueden verlo.', 'ok');
-            go(nuevo ? `/publicacion/${nuevo.id}` : '/mis-publicaciones');
+            const id = (data && data.id) || nuevoId;
+            go(id ? `/publicacion/${id}` : '/mis-publicaciones');
         } catch (ex) {
             err.textContent = msgErr(ex);
             btn.disabled = false; btn.lastChild.textContent = ' Publicar excedente';
@@ -785,11 +1011,11 @@ async function vPubDetalle(id) {
         main.innerHTML = `
             <h1 class="h2 mt8">${esc(tt)}</h1>
             <p class="lead">${esc(ss)}</p>
-            <div class="photo-big short">${x.foto_url ? `<img src="${esc(x.foto_url)}" alt="${esc(x.tipo_alimento)}">` : '🍽️'}</div>
+            <div class="photo-big short">${x.foto_url ? `<img data-foto="${esc(fotoPath(x.foto_url))}" alt="${esc(x.tipo_alimento)}">` : '🍽️'}</div>
             <div class="title-row"><h2>${esc(x.tipo_alimento)}</h2>${pill(x.estado)}</div>
             <div class="info2">
                 <div class="cell">${ico('box')}<div><small>Cantidad</small><b>${esc(fmtCant(x.cantidad, x.unidad))}${x.porciones ? `, aprox. ${fmtNum(x.porciones)} porciones` : ''}</b></div></div>
-                <div class="cell">${ico('clock')}<div><small>Recogida hoy, ${esc(fmtFecha(hoyISO()))}</small><b>Antes de las ${fmtHora(x.hora_limite)}</b></div></div>
+                <div class="cell">${ico('clock')}<div><small>Hora límite de recogida</small><b>${esc(txtLimite(x))}</b></div></div>
             </div>
             <p class="muted small mt12">Caducidad: ${fmtDMA(x.fecha_caducidad)}</p>
             ${c ? `<div class="card mt16">
@@ -800,7 +1026,7 @@ async function vPubDetalle(id) {
                     </div>
                     ${c.telefono && x.estado === 'aceptado' ? `<a class="btn btn-primary btn-block mt12" href="tel:${esc(c.telefono)}">${ico('phone')} Contactar al comedor</a>` : ''}
                 </div>` : ''}
-            ${x.estado === 'aceptado' ? `<div class="notice mt12">${ico('lock')}<div><b>Recogida coordinada</b><span>${esc(S.perfil.direccion || 'Tu dirección de recogida')}. La reserva es exclusiva para este comedor; no se puede cancelar.</span></div></div>` : ''}
+            ${x.estado === 'aceptado' ? `<div class="notice mt12">${ico('lock')}<div><b>Recogida coordinada</b><span>${esc(S.perfil.direccion || 'Tu dirección de recogida')}. La reserva es exclusiva para este comedor. Si surge un imprevisto, puedes cancelarla indicando el motivo.</span></div></div><button class="btn btn-outline btn-block mt12" id="cancelar-res">Cancelar reserva</button>` : ''}
             ${r ? `<div class="notice ${r.resultado === 'confirmada' ? '' : 'notice-err'} mt12">${ico(r.resultado === 'confirmada' ? 'checkc' : 'alert')}<div>
                     <b>${r.resultado === 'confirmada' ? `Recibieron ${esc(fmtCant(r.cantidad_recibida, x.unidad))}` : 'El comedor rechazó el lote'}</b>
                     <span>${r.resultado === 'confirmada' ? `${fmtNum(r.porciones_rescatadas)} porciones sumadas al contador público.` : `Motivo: ${esc(r.motivo || '—')}`}</span></div></div>` : ''}
@@ -809,6 +1035,7 @@ async function vPubDetalle(id) {
             ${x.estado === 'publicado' ? `<div id="sugerencias"></div><button class="btn btn-danger btn-block mt16" id="cancelar">Cancelar publicación</button>` : ''}
             ${x.estado === 'confirmado' || x.estado === 'rechazado' ? '<div id="calif-box"></div>' : ''}`;
         const bc = $('#cancelar');
+        const br = $('#cancelar-res'); if (br) br.onclick = () => cancelarReserva(id, cargar);
         if (bc) bc.onclick = () => modal({
             titulo: '¿Cancelar esta publicación?', texto: 'Dejará de estar visible para los comedores. Esta acción no se puede deshacer.',
             confirmar: 'Sí, cancelar', peligro: true,
@@ -853,13 +1080,11 @@ async function vExplorar() {
     $('#orden').addEventListener('click', () => { orden = orden === 'recientes' ? 'caducidad' : 'recientes'; if (datos.length || !$('#lista .loader')) pintar(); });
 
     const cargar = async () => {
-        const { data, error } = await sb.from('excedentes')
-            .select('*, donante:perfiles!donante_id(nombre_organizacion,direccion,logo_url,responsable)')
-            .eq('estado', 'publicado').gte('fecha_caducidad', hoyISO())
-            .order('fecha_caducidad', { ascending: true }).order('hora_limite', { ascending: true });
+        const { data, error } = await sb.rpc('excedentes_disponibles'); // el servidor ya filtra vencidos y solo expone nombre, dirección y logo
         if (!$('#lista')) return;
         if (error) { $('#lista').innerHTML = `<div class="notice notice-err">${ico('alert')}<div><b>No se pudo cargar la lista</b><span>${esc(msgErr(error))}</span></div></div>`; $('#conteo').textContent = ''; return; }
-        datos = data || [];
+        // PostgREST puede devolver la fila tal cual o envuelta con el nombre de la función; se aceptan ambas.
+        datos = (data || []).map((r) => (r && r.excedentes_disponibles ? r.excedentes_disponibles : r));
         pintar();
     };
     S.refresh = cargar;
@@ -871,12 +1096,12 @@ function tarjetaDisponible(x) {
     const urgente = diasPara(x.fecha_caducidad) <= 1;
     return `<article class="fcard">
         <button class="fcard-top" data-go="/excedente/${esc(x.id)}" aria-label="Ver detalle de ${esc(x.tipo_alimento)}">
-            <span class="thumb">${x.foto_url ? `<img src="${esc(x.foto_url)}" alt="" loading="lazy">` : '🍽️'}</span>
+            <span class="thumb">${x.foto_url ? `<img data-foto="${esc(fotoPath(x.foto_url))}" alt="" loading="lazy">` : '🍽️'}</span>
             <span style="flex:1;min-width:0">
                 <span class="fcard-title" style="display:block">${esc(x.tipo_alimento)}</span>
                 <span class="fcard-sub" style="display:block">${esc(d.nombre_organizacion || 'Empresa')} · ${esc(fmtCant(x.cantidad, x.unidad))}</span>
                 <span class="fcard-line" style="display:block">${esc(d.direccion || 'Dirección no especificada')}</span>
-                <span class="fcard-line ${urgente ? 'urgent' : ''}" style="display:block">Caduca ${fmtDM(x.fecha_caducidad)} · Retirar hasta las ${fmtHora(x.hora_limite)}</span>
+                <span class="fcard-line ${urgente ? 'urgent' : ''}" style="display:block">Retirar antes del ${fmtDM(x.fecha_caducidad)} a las ${fmtHora(x.hora_limite)}</span>
             </span>
         </button>
         <button class="btn btn-primary btn-block" data-go="/excedente/${esc(x.id)}">${ico('arrow')} Aceptar excedente</button></article>`;
@@ -885,8 +1110,7 @@ function tarjetaDisponible(x) {
 async function vExcedente(id) {
     app.innerHTML = `${topBack('/explorar')}<main class="screen with-nav">${loader()}</main>${navInferior('/explorar')}`;
     const cargar = async () => {
-        const { data: x, error } = await sb.from('excedentes')
-            .select('*, donante:perfiles!donante_id(nombre_organizacion,direccion,responsable)').eq('id', id).maybeSingle();
+        const { data: x, error } = await sb.rpc('excedente_disponible', { p_id: id });
         const main = $('main');
         if (!main) return;
         if (error) throw error;
@@ -896,16 +1120,16 @@ async function vExcedente(id) {
         }
         const d = x.donante || {};
         main.innerHTML = `
-            <div class="photo-big" style="margin-top:8px">${x.foto_url ? `<img src="${esc(x.foto_url)}" alt="${esc(x.tipo_alimento)}">` : '🍽️'}</div>
+            <div class="photo-big" style="margin-top:8px">${x.foto_url ? `<img data-foto="${esc(fotoPath(x.foto_url))}" alt="${esc(x.tipo_alimento)}">` : '🍽️'}</div>
             <div class="title-row"><h2>${esc(x.tipo_alimento)}</h2>${pill('publicado')}</div>
             <p class="greenline">${esc(d.nombre_organizacion || 'Empresa')} · ${esc(fmtCant(x.cantidad, x.unidad))}${x.porciones ? ` · aprox. ${fmtNum(x.porciones)} porciones` : ''}</p>
             <div class="info2">
                 <div class="cell">${ico('calendar')}<div><small>Caducidad</small><b>${fmtDMA(x.fecha_caducidad)}</b></div></div>
-                <div class="cell">${ico('clock')}<div><small>Retirar hasta</small><b>Hasta las ${fmtHora(x.hora_limite)}</b></div></div>
+                <div class="cell">${ico('clock')}<div><small>Retirar antes de</small><b>${esc(txtLimite(x))}</b></div></div>
                 <div class="cell wide">${ico('pin')}<div><small>Punto de recogida</small><b>${esc(d.direccion || 'Sin dirección')}</b></div></div>
-                <div class="cell wide">${ico('user2')}<div><small>Responsable de la empresa</small><b>${esc(d.responsable || '—')} · Acceso por el local</b></div></div>
+                <div class="cell wide">${ico('lock')}<div><small>Contacto de la empresa</small><b>Se muestra al reservar</b></div></div>
             </div>
-            <div class="notice notice-err mt16">${ico('heart')}<div><b>Una reserva, un compromiso</b><span>Solo un comedor puede aceptar este excedente. Al hacerlo, te comprometes a retirarlo antes de las ${fmtHora(x.hora_limite)}.</span></div></div>
+            <div class="notice notice-err mt16">${ico('heart')}<div><b>Una reserva, un compromiso</b><span>Solo un comedor puede aceptar este excedente. Al hacerlo, te comprometes a retirarlo antes del ${esc(txtLimite(x))}.</span></div></div>
             <label class="check mt16"><input type="checkbox" id="ok-compromiso"> Puedo recoger los ${esc(fmtCant(x.cantidad, x.unidad))} dentro del horario indicado.</label>
             <p class="form-error mt8" id="err"></p>
             <button class="btn btn-primary btn-block mt12" id="aceptar" disabled>${ico('check')} Aceptar para ${esc(corto(S.perfil.nombre_organizacion))}</button>`;
@@ -913,7 +1137,8 @@ async function vExcedente(id) {
         chk.addEventListener('change', () => { btn.disabled = !chk.checked; });
         btn.onclick = async () => {
             btn.disabled = true; $('#err').textContent = '';
-            const { error: e2 } = await sb.rpc('aceptar_excedente', { p_id: id });
+            const { error: e2 } = await operacionSegura(() => sb.rpc('aceptar_excedente', { p_id: id }),
+                async () => { const { data: z } = await sb.from('excedentes').select('estado,comedor_id').eq('id', id).maybeSingle(); return !!z && z.estado === 'aceptado' && z.comedor_id === S.session.user.id; });
             if (e2) { $('#err').textContent = msgErr(e2); btn.disabled = !chk.checked; if (/ya no está disponible/i.test(e2.message || '')) cargar(); return; }
             toast('¡Reservado! Pasa a recogerlo y luego confirma la recepción.', 'ok');
             go('/reservas');
@@ -950,6 +1175,7 @@ async function vReservas() {
             ${ultima ? `<h2 class="section-title">Última recepción</h2><div class="grid-list">${tarjetaPasada(ultima, recs[ultima.id])}</div>` : ''}
             ${resto.length ? `<h2 class="section-title">Historial</h2><div class="grid-list">${resto.map((x) => tarjetaPasada(x, recs[x.id])).join('')}</div>` : ''}
             <p class="footnote">Las porciones se contabilizan al confirmar la recepción, no al reservar.</p>`;
+        $$('[data-cancelar]', main).forEach((b) => { b.onclick = () => cancelarReserva(b.dataset.cancelar, cargar); });
     };
     S.refresh = cargar;
     try { await cargar(); } catch (e) { $('main').innerHTML = `<div class="notice notice-err">${ico('alert')}<div><b>Error</b><span>${esc(msgErr(e))}</span></div></div>`; }
@@ -959,7 +1185,7 @@ function tarjetaReserva(x) {
     const d = x.donante || {};
     return `<article class="fcard">
         <div class="fcard-top" style="cursor:default">
-            <span class="thumb">${x.foto_url ? `<img src="${esc(x.foto_url)}" alt="" loading="lazy">` : '🍽️'}</span>
+            <span class="thumb">${x.foto_url ? `<img data-foto="${esc(fotoPath(x.foto_url))}" alt="" loading="lazy">` : '🍽️'}</span>
             <span style="flex:1;min-width:0">
                 <span class="fcard-title" style="display:block">${esc(x.tipo_alimento)}</span>
                 <span class="fcard-sub" style="display:block">${esc(d.nombre_organizacion || 'Empresa')} · ${esc(fmtCant(x.cantidad, x.unidad))}</span>
@@ -967,12 +1193,13 @@ function tarjetaReserva(x) {
             </span>
         </div>
         <div class="info2" style="grid-template-columns:1fr;margin-top:12px">
-            <div class="cell">${ico('clock')}<div><small>Recogida hoy, ${esc(fmtLargo(hoyISO()))}</small><b>Antes de las ${fmtHora(x.hora_limite)}</b></div></div>
+            <div class="cell">${ico('clock')}<div><small>Hora límite de recogida</small><b>${esc(txtLimite(x))}</b></div></div>
             <div class="cell">${ico('pin')}<div><small>Dónde recoger</small><b>${esc(d.direccion || '—')}</b></div></div>
         </div>
         <p class="fcard-line" style="margin-top:10px">1. Coordina con ${esc(primerNombre(d.responsable) || 'la empresa')}${d.telefono ? ` · ${esc(d.telefono)}` : ''}. 2. Recoge los alimentos en el local. 3. Confirma la cantidad real al recibirlos.</p>
         <div class="btn-row">
             ${d.telefono ? `<a class="btn btn-outline" style="flex:0 0 auto" href="tel:${esc(d.telefono)}">${ico('phone')} Contactar</a>` : ''}
+            <button class="btn btn-outline" style="flex:0 0 auto" data-cancelar="${esc(x.id)}">Cancelar</button>
             <button class="btn btn-primary" data-go="/recepcion/${esc(x.id)}">Confirmar recepción</button>
         </div></article>`;
 }
@@ -984,7 +1211,7 @@ function tarjetaPasada(x, r) {
         : x.estado === 'rechazado' && r ? `Lote rechazado · ${esc(r.motivo || '')}` : '';
     return `<article class="fcard">
         <div class="fcard-top" style="cursor:default">
-            <span class="thumb">${x.foto_url ? `<img src="${esc(x.foto_url)}" alt="" loading="lazy">` : '🍽️'}</span>
+            <span class="thumb">${x.foto_url ? `<img data-foto="${esc(fotoPath(x.foto_url))}" alt="" loading="lazy">` : '🍽️'}</span>
             <span style="flex:1;min-width:0">
                 <span class="fcard-title" style="display:block">${esc(x.tipo_alimento)} · ${esc(fmtCant(r && r.cantidad_recibida ? r.cantidad_recibida : x.cantidad, x.unidad))}</span>
                 <span class="fcard-sub" style="display:block">${esc(d.nombre_organizacion || 'Empresa')} · ${esc(fecha)}</span>
@@ -1011,6 +1238,7 @@ async function vRecepcion(id) {
     }
     const d = x.donante || {};
     const unidad = x.unidad;
+    const tope = Number(x.cantidad_maxima_autorizada || x.cantidad); // corrección 2: no se puede recibir más de lo publicado
     const porcDe = (q) => Math.max(1, Math.round(Number(x.porciones || x.cantidad) * q / Number(x.cantidad)));
     const ref = (unidad === 'kg' || unidad === 'litros') ? Math.round(Number(x.porciones || x.cantidad) / Number(x.cantidad) * 100) / 100 : null;
     let st = null;
@@ -1019,9 +1247,9 @@ async function vRecepcion(id) {
         <p class="lead">${esc(x.tipo_alimento)} · ${esc(d.nombre_organizacion || 'Empresa')} · Reserva de ${esc(fmtCant(x.cantidad, unidad))}</p>
         <section class="panel-ok">
             <h3>${ico('checkc')} Confirmar recepción</h3>
-            <p class="sub">Registra únicamente lo que recibiste en buen estado.</p>
+            <p class="sub">Registra únicamente lo que recibiste en buen estado. Máximo: ${esc(fmtCant(tope, unidad))}.</p>
             <div class="row2 mt8">
-                <div class="field"><label for="cant">Cantidad real *</label><input class="input" id="cant" type="number" inputmode="decimal" min="0.1" step="any" value="${esc(x.cantidad)}"></div>
+                <div class="field"><label for="cant">Cantidad real *</label><input class="input" id="cant" type="number" inputmode="decimal" min="0.1" max="${esc(tope)}" step="any" value="${esc(x.cantidad)}"></div>
                 <div class="field"><label for="uni">Unidad *</label><select class="input" id="uni" disabled><option>${esc(unidadTxt(unidad))}</option></select></div>
             </div>
             <p class="calc" id="calc"></p>
@@ -1040,6 +1268,9 @@ async function vRecepcion(id) {
         </section>`;
     const pintarCalc = () => {
         const q = parseFloat($('#cant').value);
+        const eCant = $('#err-ok');
+        if (eCant) eCant.textContent = q > tope ? `No puedes registrar más de lo publicado (${fmtCant(tope, unidad)}). Si la publicación tenía un error, pide una corrección a la administración.` : '';
+        const btnC = $('#confirmar'); if (btnC) btnC.disabled = !(q > 0) || q > tope;
         if (q > 0) {
             const qt = Number(q).toLocaleString('es-AR', { maximumFractionDigits: 2 });
             const porc = porcDe(q);
@@ -1061,8 +1292,10 @@ async function vRecepcion(id) {
         const q = parseFloat($('#cant').value);
         const e1 = $('#err-ok'); e1.textContent = '';
         if (!(q > 0)) { e1.textContent = 'Indica la cantidad realmente recibida.'; return; }
+        if (q > tope) { e1.textContent = `No puedes registrar más de lo publicado (${fmtCant(tope, unidad)}).`; return; }
         $('#confirmar').disabled = true;
-        const { error: er } = await sb.rpc('confirmar_recepcion', { p_id: id, p_cantidad: q });
+        const { error: er } = await operacionSegura(() => sb.rpc('confirmar_recepcion', { p_id: id, p_cantidad: q }),
+            async () => { const { data: z } = await sb.from('excedentes').select('estado').eq('id', id).maybeSingle(); return !!z && z.estado === 'confirmado'; });
         if (er) { e1.textContent = msgErr(er); $('#confirmar').disabled = false; return; }
         toast('¡Recepción confirmada! El contador público ya subió.', 'ok');
         go(`/calificar/${id}`);
@@ -1072,7 +1305,8 @@ async function vRecepcion(id) {
         const e2 = $('#err-bad'); e2.textContent = '';
         if (m.length < 3) { e2.textContent = 'Indica el motivo del rechazo.'; return; }
         $('#rechazar').disabled = true;
-        const { error: er } = await sb.rpc('rechazar_recepcion', { p_id: id, p_motivo: m });
+        const { error: er } = await operacionSegura(() => sb.rpc('rechazar_recepcion', { p_id: id, p_motivo: m }),
+            async () => { const { data: z } = await sb.from('excedentes').select('estado').eq('id', id).maybeSingle(); return !!z && z.estado === 'rechazado'; });
         if (er) { e2.textContent = msgErr(er); $('#rechazar').disabled = false; return; }
         toast('Lote rechazado y registrado en el historial.');
         go(`/calificar/${id}`);

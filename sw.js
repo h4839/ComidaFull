@@ -1,4 +1,4 @@
-const CACHE_NAME = 'comidafull-v2';
+const CACHE_NAME = 'comidafull-v3';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -7,7 +7,9 @@ const ASSETS_TO_CACHE = [
   './js/app.js',
   './manifest.json',
   './icons/icon-192.png',
-  './icons/icon-512.png'
+  './icons/icon-512.png',
+  './icons/icon-maskable-512.png',
+  './portada.jpeg'
 ];
 
 // Instalación: guarda los archivos base
