@@ -24,6 +24,39 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const $ = (sel, root = app) => root.querySelector(sel);
 const $$ = (sel, root = app) => [...root.querySelectorAll(sel)];
 
+/* ---------- Vibración y ripple al tocar botones ---------- */
+const TAP_SELECTOR = 'button, a.menu-row, a.item';
+
+function vibrar(ms = 12) {
+    try { if (navigator.vibrate) navigator.vibrate(ms); } catch (_) { /* no soportado en este dispositivo */ }
+}
+
+function crearRipple(el, x, y) {
+    const r = el.getBoundingClientRect();
+    const d = Math.max(r.width, r.height) * 2.2;
+    const span = document.createElement('span');
+    span.className = 'ripple';
+    span.style.width = span.style.height = d + 'px';
+    span.style.left = (x - r.left - d / 2) + 'px';
+    span.style.top = (y - r.top - d / 2) + 'px';
+    el.appendChild(span);
+    const limpiar = () => span.remove();
+    span.addEventListener('animationend', limpiar);
+    setTimeout(limpiar, 700);
+}
+
+document.addEventListener('pointerdown', (e) => {
+    if (e.button > 0) return; // solo clic izquierdo / toque / lápiz
+    const el = e.target.closest(TAP_SELECTOR);
+    if (!el || el.disabled || el.classList.contains('disabled') || el.getAttribute('aria-disabled') === 'true') return;
+    vibrar();
+    crearRipple(el, e.clientX, e.clientY);
+}, { passive: true });
+
+document.addEventListener('change', (e) => {
+    if (e.target.closest && e.target.closest('.switch')) vibrar(8);
+}, { passive: true });
+
 const ICONS = {
     leaf: '<path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 4.18 2 8 0 5.5-4.78 10-10 10Z"/><path d="M2 21c0-3 1.85-5.36 5.08-6C9.5 14.52 12 13 13 12"/>',
     list: '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>',
@@ -432,7 +465,7 @@ function vLogin() {
                 <div class="field"><label for="clave">Contraseña</label>
                     <div class="input-wrap"><input class="input" id="clave" type="password" autocomplete="current-password" placeholder="••••••••" required>${ojo()}</div></div>
                 <div class="between">
-                    <label class="check"><input type="checkbox" id="recordar" checked> Recordarme</label>
+                    <label class="check"><span>Recordarme</span><span class="switch"><input type="checkbox" id="recordar" checked><span class="track"></span><span class="thumb"></span></span></label>
                     <button type="button" class="btn-ghost link-sm" id="olvide" style="border:0;background:none;color:var(--v700);font-weight:600;font-size:13px;cursor:pointer">Olvidé mi contraseña</button>
                 </div>
                 <p class="form-error" id="err"></p>
@@ -812,7 +845,7 @@ async function vPublicar() {
                         <span class="ph">${ico('camera', 26)}<br>Toma o sube una foto</span></label>
                     <span class="form-error" id="e-foto"></span></div>
                 <div class="locbox">${ico('pin')}<div><b>${esc(p.nombre_organizacion)}</b><span>${esc(p.direccion || 'Sin dirección registrada')}</span></div></div>
-                <label class="check"><input type="checkbox" id="ok-estado"> Declaro que los alimentos están en buen estado, son aptos para el consumo y se conservaron correctamente.</label>
+                <label class="check"><span>Declaro que los alimentos están en buen estado, son aptos para el consumo y se conservaron correctamente.</span><span class="switch"><input type="checkbox" id="ok-estado"><span class="track"></span><span class="thumb"></span></span></label>
                 <span class="form-error" id="e-ok"></span>
                 <p class="form-error" id="err"></p>
                 <button class="btn btn-primary btn-block" type="submit">${ico('plus')} Publicar excedente</button>
@@ -1130,7 +1163,7 @@ async function vExcedente(id) {
                 <div class="cell wide">${ico('lock')}<div><small>Contacto de la empresa</small><b>Se muestra al reservar</b></div></div>
             </div>
             <div class="notice notice-err mt16">${ico('heart')}<div><b>Una reserva, un compromiso</b><span>Solo un comedor puede aceptar este excedente. Al hacerlo, te comprometes a retirarlo antes del ${esc(txtLimite(x))}.</span></div></div>
-            <label class="check mt16"><input type="checkbox" id="ok-compromiso"> Puedo recoger los ${esc(fmtCant(x.cantidad, x.unidad))} dentro del horario indicado.</label>
+            <label class="check mt16"><span>Puedo recoger los ${esc(fmtCant(x.cantidad, x.unidad))} dentro del horario indicado.</span><span class="switch"><input type="checkbox" id="ok-compromiso"><span class="track"></span><span class="thumb"></span></span></label>
             <p class="form-error mt8" id="err"></p>
             <button class="btn btn-primary btn-block mt12" id="aceptar" disabled>${ico('check')} Aceptar para ${esc(corto(S.perfil.nombre_organizacion))}</button>`;
         const chk = $('#ok-compromiso'), btn = $('#aceptar');

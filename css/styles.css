@@ -121,8 +121,22 @@ textarea.input { min-height: 84px; resize: vertical; }
 .input-wrap .input { padding-right: 44px; }
 .input-wrap .i-right { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); padding: 8px; color: var(--muted); display: grid; place-items: center; background: none; border: 0; pointer-events: none; }
 .input-wrap button.i-right { pointer-events: auto; }
-.check { display: flex; align-items: flex-start; gap: 10px; font-size: 13.5px; line-height: 1.4; }
-.check input { width: 19px; height: 19px; accent-color: var(--v700); margin-top: 1px; flex: none; }
+.check { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13.5px; line-height: 1.4; }
+.check > span { flex: 1; }
+
+/* Interruptor (toggle) animado, usado dentro de .check y donde se necesite un sí/no */
+.switch { position: relative; flex: none; width: 46px; height: 27px; }
+.switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; z-index: 2; }
+.switch .track { position: absolute; inset: 0; background: var(--gray-bg); border-radius: 999px; transition: background .25s ease; }
+.switch .thumb {
+    position: absolute; top: 3px; left: 3px; width: 21px; height: 21px; border-radius: 50%;
+    background: #fff; box-shadow: 0 1px 3px rgba(20,32,26,.3);
+    transition: transform .25s cubic-bezier(.4,0,.2,1), box-shadow .15s;
+}
+.switch input:checked ~ .track { background: var(--v700); }
+.switch input:checked ~ .thumb { transform: translateX(19px); }
+.switch input:active ~ .thumb { box-shadow: 0 1px 3px rgba(20,32,26,.3), 0 0 0 7px rgba(21,128,61,.16); }
+.switch input:focus-visible ~ .track { box-shadow: 0 0 0 3px rgba(21,128,61,.3); }
 .between { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .link-sm { font-size: 13px; font-weight: 600; }
 .form-error { color: var(--red); font-size: 13.5px; font-weight: 500; }
@@ -347,6 +361,20 @@ button.item:hover, a.item:hover { border-color: #b9d8c4; text-decoration: none; 
 .loader { display: grid; place-items: center; padding: 40px 0; color: var(--muted); }
 .spin { width: 22px; height: 22px; border: 3px solid var(--v100); border-top-color: var(--v700); border-radius: 50%; animation: sp .7s linear infinite; }
 @keyframes sp { to { transform: rotate(360deg); } }
+
+/* ---------- Vibración, presión y ripple al tocar botones ---------- */
+button, a.menu-row, a.item {
+    position: relative; overflow: hidden; -webkit-tap-highlight-color: transparent;
+    transition: transform .12s cubic-bezier(.3,.7,.4,1);
+    --ripple-color: rgba(20,32,26,.14);
+}
+.btn-primary, .pill-done { --ripple-color: rgba(255,255,255,.4); }
+button:active, a.menu-row:active, a.item:active { transform: scale(.96); }
+.ripple {
+    position: absolute; border-radius: 50%; background: var(--ripple-color);
+    transform: scale(0); opacity: 1; pointer-events: none; animation: ripple-out .55s ease-out forwards;
+}
+@keyframes ripple-out { to { transform: scale(1); opacity: 0; } }
 
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 
