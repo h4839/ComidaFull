@@ -9,7 +9,7 @@ const app = document.getElementById('app');
 
 // Datos de contacto que se muestran en "Ayuda y contacto" (déjalos vacíos si no quieres mostrarlos).
 // ⚠️ CORRECCIÓN 7: escribe aquí el correo REAL de soporte (y un teléfono si quieres). Sin correo, la pantalla de ayuda avisa que no está configurado.
-const CONTACTO = { correo: 'alvardochavemi@gmail.com', telefono: '' };
+const CONTACTO = { correo: 'alvardochavemi@gmail.com', telefono: '4291328604' };
 
 /* =====================================================================
    Estado global
@@ -1231,10 +1231,10 @@ function tarjetaReserva(x) {
         </div>
         <p class="fcard-line" style="margin-top:10px">1. Coordina con ${esc(primerNombre(d.responsable) || 'la empresa')}${d.telefono ? ` · ${esc(d.telefono)}` : ''}. 2. Recoge los alimentos en el local. 3. Confirma la cantidad real al recibirlos.</p>
         <div class="btn-row">
-            ${d.telefono ? `<a class="btn btn-outline" style="flex:0 0 auto" href="tel:${esc(d.telefono)}">${ico('phone')} Contactar</a>` : ''}
-            <button class="btn btn-outline" style="flex:0 0 auto" data-cancelar="${esc(x.id)}">Cancelar</button>
-            <button class="btn btn-primary" data-go="/recepcion/${esc(x.id)}">Confirmar recepción</button>
-        </div></article>`;
+            ${d.telefono ? `<a class="btn btn-outline" href="tel:${esc(d.telefono)}">${ico('phone')} Contactar</a>` : ''}
+            <button class="btn btn-outline" data-cancelar="${esc(x.id)}">Cancelar</button>
+        </div>
+        <button class="btn btn-primary btn-block mt8" data-go="/recepcion/${esc(x.id)}">${ico('check')} Confirmar recepción</button></article>`;
 }
 
 function tarjetaPasada(x, r) {
